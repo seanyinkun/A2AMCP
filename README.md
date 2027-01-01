@@ -5,6 +5,12 @@
 
 仓库：https://github.com/seanyinkun/A2AMCP
 
+## v0.2.1 稳定性修复
+
+- 已存在的空文件、非法 UTF-8、无效 JSON 或错误状态结构均视为损坏：禁止继续覆盖，并保留原始字节副本；不同的损坏内容另存编号副本。
+- 任务必须先认领，只有当前负责人（调用方填写的 author）能够提交带 task_id 的产物并完成任务；未认领、非负责人、已完成的任务均拒绝且不消耗回合。独立评审产物仍可不带 task_id 提交。此处是任务归属校验，不等同于身份认证。
+- 增量消息返回 next_since_seq、has_more、history_gap 与 oldest_available_seq。latest_seq 仍表示房间最新序号，并非安全的分页游标。
+
 ## 相对最初设计稿的改动
 
 - **多进程共享状态**：stdio 模式下，每个客户端都会各自启动一个 Server 进程。现在每次操作都会先加排他文件锁、从磁盘重新读取，再用“临时文件 + 原子替换”写回，所以不同进程能看到彼此的写入，并发写入也不会互相覆盖。
@@ -14,7 +20,7 @@
 - **人类审批改为单独通道**：MCP 工具 `post_message` 不再接受 `is_human` 参数，AI 无法自己把回合计数清零。人类通过命令行 `agent-hub-mcp say` / `reset` 操作；HTTP 模式下也可以调用带令牌的 `/human/*` 接口。
 - **回合上限覆盖所有 AI 写操作**：`post_message`、`create_task`、`claim_task`、`update_artifact` 共用同一个计数，AI 不能靠只改任务或产物来绕过上限。读取类工具和 `join_room` 不计数。
 - **认领冲突**：检查和写入在同一把锁内完成，并发认领只有一个会成功；已完成的任务不能再认领。
-- 消息带递增的 `seq`，`read_messages` 支持 `since_seq` 只读取新消息；每个房间最多保留最近 1000 条消息。
+- 消息带递增的 `seq`，`read_messages` 支持 `since_seq` 只读取新消息；每个房间最多保留最近 1000 条消息。增量读取时使用返回的 next_since_seq 续读，has_more 为 true 时继续读取；history_gap 为 true 表示此前部分消息已被清理。
 - 增加了 Streamable HTTP 模式，多个客户端可以连接同一个正在运行的 Server。
 - 依赖固定为 `mcp>=1.2,<2`：mcp 2.x 已把 `FastMCP` 改名为 `MCPServer`，原稿的导入写法在 2.x 下会直接报错。
 - 补充了自动化测试。
@@ -81,7 +87,7 @@ Streamable HTTP 模式（客户端需要支持该传输方式）：
 | --- | --- | --- |
 | `join_room(room_id, agent_id, role, vendor)` | 加入房间并登记角色 | 否 |
 | `get_room_snapshot(room_id)` | 查看成员、任务、产物摘要、回合用量、是否已暂停 | 否 |
-| `read_messages(room_id, limit, only_for, since_seq)` | 读取消息，可用 `since_seq` 只取新消息 | 否 |
+| `read_messages(room_id, limit, only_for, since_seq)` | 读取消息，用 `since_seq` 与 `next_since_seq` 无遗漏地分页读取尚存消息 | 否 |
 | `post_message(room_id, sender, content, to)` | 以 AI 身份发言 | 是 |
 | `create_task(room_id, title, description, created_by)` | 创建任务 | 是 |
 | `claim_task(room_id, task_id, agent_id)` | 认领任务，已被别人认领时返回错误 | 是 |
@@ -95,8 +101,8 @@ Streamable HTTP 模式（客户端需要支持该传输方式）：
 ```text
 你现在加入了跨模型协作房间 【room_id】。你的身份是 【agent_id】，职责是 【role】。 请立即执行以下步骤：
 1. 调用 join_room 注册自己。
-2. 调用 get_room_snapshot 和 read_messages 了解当前任务和上下文。之后用 read_messages 的 since_seq 参数只读取新消息。
-3. 完成属于你职责的任务，交接结果时用 update_artifact 提交产物，并用 post_message @ 下一个角色。接手别人的产物时，用 get_artifact 读取完整内容。
+2. 调用 get_room_snapshot 和 read_messages 了解当前任务和上下文。之后用 read_messages 的 since_seq 参数只读取新消息，将返回的 next_since_seq 作为下一次 since_seq；has_more 为 true 时先继续读取，history_gap 为 true 时向老板报告历史消息缺失。
+3. 先用 claim_task 认领属于自己职责的任务，再执行任务；交接结果时用 update_artifact 提交产物，并用 post_message @ 下一个角色。接手别人的产物时，用 get_artifact 读取完整内容。
 4. 如果任何工具返回 blocked: true（达到自动回合上限），立即停止并向我汇报进度，等待人类审批。
 ```
 

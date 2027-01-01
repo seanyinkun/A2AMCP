@@ -90,6 +90,50 @@ def test_corrupt_state_is_not_erased(state: Path) -> None:
     assert state.with_name("state.json.corrupt").read_text(encoding="utf-8") == broken
 
 
+@pytest.mark.parametrize("raw", [b"", b"  \n", b"\xff\xfe", b"{}", b'{"rooms":[]}', b'{"rooms":{"r":{"tasks":[]}}}'])
+def test_existing_invalid_state_is_never_reset(state: Path, raw: bytes) -> None:
+    state.write_bytes(raw)
+    s = HubStore(state)
+    with pytest.raises(StateCorruptError):
+        s.post_message("r", "a", "must not overwrite")
+    with pytest.raises(StateCorruptError):
+        s.get_room_snapshot("r")
+    assert state.read_bytes() == raw
+    assert state.with_name("state.json.corrupt").read_bytes() == raw
+
+
+def test_distinct_corrupt_states_preserve_distinct_backups(state: Path) -> None:
+    s = HubStore(state)
+    for raw in (b'{"rooms":', b"\xff"):
+        state.write_bytes(raw)
+        with pytest.raises(StateCorruptError):
+            s.post_message("r", "a", "must not overwrite")
+    assert state.with_name("state.json.corrupt").read_bytes() == b'{"rooms":'
+    assert state.with_name("state.json.corrupt.1").read_bytes() == b"\xff"
+    assert state.read_bytes() == b"\xff"
+
+
+def test_only_claimed_task_owner_can_complete(state: Path) -> None:
+    s = HubStore(state)
+    tid = s.create_task("r", "spec", "write spec", "planner")["id"]
+    before = state.read_bytes()
+    assert "error" in s.update_artifact("r", "spec.md", "unclaimed", "bob", task_id=tid)
+    assert state.read_bytes() == before
+    s.claim_task("r", tid, "alice")
+    before = state.read_bytes()
+    assert "error" in s.update_artifact("r", "spec.md", "not yours", "bob", task_id=tid)
+    assert state.read_bytes() == before
+    assert s.update_artifact("r", "spec.md", "valid", "alice", task_id=tid)["version"] == 1
+    before = state.read_bytes()
+    assert "error" in s.update_artifact("r", "spec.md", "duplicate", "alice", task_id=tid)
+    assert state.read_bytes() == before
+    assert s.get_room_snapshot("r")["tasks"][0]["status"] == "done"
+    assert s.get_artifact("r", "spec.md")["content"] == "valid"
+    # A reviewer can still publish an independent review, without completing
+    # someone else's task or revising the completed task summary.
+    assert s.update_artifact("r", "review.md", "review", "bob")["version"] == 1
+
+
 def test_artifact_handoff_versions_and_task_done(state: Path) -> None:
     s = HubStore(state)
     tid = s.create_task("r", "spec", "write spec", "alice")["id"]
@@ -145,6 +189,41 @@ def test_since_seq(state: Path) -> None:
     assert r["latest_seq"] == 3
 
 
+def test_incremental_paging_tracks_continuation_not_room_watermark(state: Path) -> None:
+    s = HubStore(state)
+    for i in range(6):
+        s.post_message("r", "a", str(i), to="b" if i % 2 == 0 else "c")
+    cursor = 0
+    got = []
+    while True:
+        page = s.read_messages("r", only_for="b", since_seq=cursor, limit=1)
+        got.extend(m["seq"] for m in page["messages"])
+        assert page["latest_seq"] == 6
+        assert page["next_since_seq"] >= cursor
+        cursor = page["next_since_seq"]
+        if not page["has_more"]:
+            break
+    assert got == [1, 3, 5]
+    assert cursor == 6
+    assert not s.read_messages("r", only_for="b", since_seq=cursor)["messages"]
+    s.post_message("r", "a", "new", to="b")
+    assert [m["seq"] for m in s.read_messages("r", only_for="b", since_seq=cursor)["messages"]] == [7]
+
+
+def test_incremental_paging_reports_trimmed_history(state: Path, monkeypatch) -> None:
+    monkeypatch.setattr("agent_hub.store.MAX_MESSAGES_PER_ROOM", 3)
+    s = HubStore(state)
+    for i in range(5):
+        s.post_message("r", "a", str(i))
+    page = s.read_messages("r", since_seq=0, limit=1)
+    assert page["history_gap"] is True and page["oldest_available_seq"] == 3
+    assert page["next_since_seq"] == 3 and page["has_more"] is True
+    page = s.read_messages("r", since_seq=3)
+    assert page["history_gap"] is False and not page["has_more"]
+    assert [m["seq"] for m in page["messages"]] == [4, 5]
+    assert s.read_messages("missing", since_seq=0)["next_since_seq"] == 0
+
+
 # ---------- MCP protocol level ----------
 
 def _payload(result) -> object:
@@ -188,6 +267,12 @@ async def _stdio_two_clients(state: Path) -> None:
             c2 = _payload(await b.call_tool("claim_task", {"room_id": "demo", "task_id": task["id"], "agent_id": "gpt"}))
             assert c1["owner"] == "claude" and "error" in c2 and "claude" in c2["error"]
 
+            denied = _payload(await b.call_tool("update_artifact", {"room_id": "demo", "name": "design.md", "content": "not mine", "author": "gpt", "task_id": task["id"]}))
+            assert "error" in denied
+            page = _payload(await b.call_tool("read_messages", {"room_id": "demo", "since_seq": 0, "limit": 1}))
+            assert page["has_more"] and page["latest_seq"] == 2 and page["next_since_seq"] == 1
+            next_page = _payload(await b.call_tool("read_messages", {"room_id": "demo", "since_seq": page["next_since_seq"]}))
+            assert [m["content"] for m in next_page["messages"]] == ["hi from B"]
             await a.call_tool("update_artifact", {"room_id": "demo", "name": "design.md", "content": "# Design\nfull text", "author": "claude", "task_id": task["id"]})
             art = _payload(await b.call_tool("get_artifact", {"room_id": "demo", "name": "design.md"}))
             assert art["content"] == "# Design\nfull text"
@@ -208,6 +293,13 @@ async def _stdio_two_clients(state: Path) -> None:
             assert out.returncode == 0, out.stderr
             res = _payload(await a.call_tool("post_message", {"room_id": "demo", "sender": "claude", "content": "resumed"}))
             assert res["blocked"] is False
+
+            # Exercise the MCP error guard, not just the underlying store.
+            state.write_bytes(b"\xff")
+            corrupt = _payload(await a.call_tool("post_message", {"room_id": "demo", "sender": "claude", "content": "do not overwrite"}))
+            assert corrupt["state_corrupt"] is True
+            assert state.read_bytes() == b"\xff"
+            assert state.with_name("state.json.corrupt").read_bytes() == b"\xff"
 
 
 def test_two_stdio_server_processes_share_room(state: Path) -> None:
