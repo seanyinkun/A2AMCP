@@ -57,8 +57,9 @@ def post_message(room_id: str, sender: str, content: str, to: str = "all") -> di
 @mcp.tool()
 @_guard
 def read_messages(room_id: str, limit: int = 20, only_for: str | None = None, since_seq: int | None = None) -> dict:
-    """Read messages in the room. Pass since_seq (last seen seq) to get only newer messages, oldest first.
-    only_for filters to messages addressed to that agent_id, broadcast, or sent by it."""
+    """Read messages. For incremental reads pass since_seq, then reuse next_since_seq.
+    If has_more is true, read the next page before advancing. latest_seq is only the room watermark.
+    history_gap indicates older messages were trimmed. only_for filters messages for or sent by the agent."""
     return store.read_messages(room_id=room_id, limit=limit, only_for=only_for, since_seq=since_seq)
 
 
@@ -86,7 +87,8 @@ def update_artifact(
     task_id: str | None = None,
     summary: str = "",
 ) -> dict:
-    """Publish a handoff artifact (code, spec, review) and optionally mark a task as done.
+    """Publish a handoff artifact (code, spec, review). To complete a task, claim it first
+    and pass its task_id as the task owner (author). Done tasks cannot be completed again.
     Previous versions are kept. Counts toward the turn limit."""
     return store.update_artifact(
         room_id=room_id, name=name, content=content, author=author, task_id=task_id, summary=summary

@@ -92,28 +92,50 @@ class HubStore:
     def _load(self) -> dict[str, Any]:
         if not self.data_path.exists():
             return {"rooms": {}}
-        raw = self.data_path.read_text(encoding="utf-8")
-        if not raw.strip():
-            return {"rooms": {}}
+        raw = self.data_path.read_bytes()
         try:
-            state = json.loads(raw)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            # An existing empty file is not a fresh store. Never silently reset it.
+            state = json.loads(raw.decode("utf-8"))
+            if not isinstance(state, dict) or not isinstance(state.get("rooms"), dict):
+                raise ValueError("expected a JSON object containing a rooms object")
+            for room_id, room in state["rooms"].items():
+                if not isinstance(room, dict):
+                    raise ValueError(f"room {room_id!r} is not an object")
+                # Missing fields may come from older versions and are initialized
+                # by _room; refuse malformed fields rather than overwriting them.
+                for key, expected in (("agents", dict), ("messages", list),
+                                      ("tasks", dict), ("artifacts", dict)):
+                    if key in room and not isinstance(room[key], expected):
+                        raise ValueError(f"room {room_id!r}: {key} has an unexpected type")
+        except (ValueError, UnicodeDecodeError) as exc:
+            try:
+                backup = self._preserve_corrupt(raw)
+                detail = f"A byte-for-byte copy is at {backup}."
+            except OSError as backup_exc:
+                detail = f"Could not create a backup: {backup_exc}."
             raise StateCorruptError(
-                f"State file {self.data_path} is not valid JSON ({exc}). "
-                "It was left untouched; fix it or move it away manually. "
-                f"A copy of the broken content is at {self._preserve_corrupt(raw)}."
+                f"State file {self.data_path} is corrupt ({exc}). "
+                f"It was left untouched; fix it or move it away manually. {detail}"
             ) from exc
-        if not isinstance(state, dict) or not isinstance(state.setdefault("rooms", {}), dict):
-            raise StateCorruptError(
-                f"State file {self.data_path} has an unexpected structure. It was left untouched."
-            )
         return state
 
-    def _preserve_corrupt(self, raw: str) -> Path:
-        backup = self.data_path.with_name(self.data_path.name + ".corrupt")
-        if not backup.exists():
-            backup.write_text(raw, encoding="utf-8")
-        return backup
+    def _preserve_corrupt(self, raw: bytes) -> Path:
+        # The state lock is held. Preserve earlier distinct corruptions too.
+        base = self.data_path.with_name(self.data_path.name + ".corrupt")
+        backup = base
+        i = 0
+        while True:
+            try:
+                with backup.open("xb") as f:
+                    f.write(raw)
+                    f.flush()
+                    os.fsync(f.fileno())
+                return backup
+            except FileExistsError:
+                if backup.read_bytes() == raw:
+                    return backup
+                i += 1
+                backup = base.with_name(f"{base.name}.{i}")
 
     def _save(self, state: dict[str, Any]) -> None:
         fd, tmp = tempfile.mkstemp(prefix=self.data_path.name + ".", suffix=".tmp", dir=self.data_path.parent)
@@ -291,18 +313,34 @@ class HubStore:
         def op(state: dict[str, Any]) -> Any:
             room = self._room(state, room_id, create=False)
             if room is None:
-                return {"messages": [], "latest_seq": 0, "turns_since_human": 0}
+                return {"messages": [], "latest_seq": 0, "next_since_seq": 0,
+                        "has_more": False, "history_gap": False,
+                        "oldest_available_seq": None, "turns_since_human": 0,
+                        "max_turns_per_cycle": DEFAULT_MAX_TURNS, "paused": False}
+            latest = room["next_seq"] - 1
             msgs = room["messages"]
+            oldest = msgs[0].get("seq", 0) if msgs else None
+            history_gap = (since_seq is not None and oldest is not None
+                           and since_seq < oldest - 1)
             if only_for:
                 msgs = [m for m in msgs if m["to"] in ("all", only_for) or m["sender"] == only_for]
+            has_more = False
             if since_seq is not None:
                 msgs = [m for m in msgs if m.get("seq", 0) > since_seq]
-                msgs = msgs[:limit]  # oldest unseen first, so nothing is skipped
+                has_more = len(msgs) > limit
+                msgs = msgs[:limit]  # oldest unseen first
             else:
                 msgs = msgs[-limit:]
+            # Keep latest_seq as the room watermark for existing callers.
+            # next_since_seq is the continuation cursor, not the watermark.
+            next_since_seq = msgs[-1]["seq"] if has_more else latest
             return {
                 "messages": msgs,
-                "latest_seq": room["next_seq"] - 1,
+                "latest_seq": latest,
+                "next_since_seq": next_since_seq,
+                "has_more": has_more,
+                "history_gap": history_gap,
+                "oldest_available_seq": oldest,
                 "turns_since_human": room["turns_since_human"],
                 "max_turns_per_cycle": room["max_turns_per_cycle"],
                 "paused": room["turns_since_human"] >= room["max_turns_per_cycle"],
@@ -375,8 +413,13 @@ class HubStore:
             assert room is not None
             if blocked := self._turn_blocked(room):
                 return blocked, False
-            if task_id and task_id not in room["tasks"]:
-                return {"error": f"Task {task_id} not found"}, False
+            if task_id is not None:
+                task = room["tasks"].get(task_id)
+                if task is None:
+                    return {"error": f"Task {task_id} not found"}, False
+                if task["status"] != "in_progress" or task["owner"] != author:
+                    return {"error": f"Task {task_id} must be in progress and owned by {author}",
+                            "owner": task["owner"], "status": task["status"]}, False
             room["turns_since_human"] += 1
             now = int(time.time())
             summary_ = summary or content[:200]
@@ -396,7 +439,7 @@ class HubStore:
                 "version": version,
                 "history": history,
             }
-            if task_id:
+            if task_id is not None:
                 room["tasks"][task_id]["status"] = "done"
                 room["tasks"][task_id]["summary"] = summary_
             return {
