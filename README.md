@@ -5,6 +5,8 @@
 
 仓库：https://github.com/seanyinkun/A2AMCP
 
+项目规划（目标、当前进度、卡住的地方和下一步）：[docs/planning.md](docs/planning.md)
+
 ## v0.2.1 稳定性修复
 
 - 已存在的空文件、非法 UTF-8、无效 JSON 或错误状态结构均视为损坏：禁止继续覆盖，并保留原始字节副本；不同的损坏内容另存编号副本。
