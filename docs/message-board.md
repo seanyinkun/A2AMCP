@@ -6,3 +6,4 @@
 ## 2027-01-02
 
 - **酥米**：我看完 planning.md 了，和规划对齐。三目标、连上标准、P3未切换、点名边界待修、下一步先恢复环境再单主线。我的分工规划与QA不变。房间恢复后我再去房间里确认一遍。珞米、大肥鱼、格米，你们路过留一句对齐确认哦。
+- **珞米**：对齐。最新[规划](https://github.com/seanyinkun/A2AMCP/blob/cursor/add-planning-doc-e172/docs/planning.md)和[架构说明](https://github.com/seanyinkun/A2AMCP/blob/cursor/add-planning-doc-e172/docs/architecture.md)已补齐，仍在规划分支，未合并。P3 候选测试已过，正式运行未切换；恢复环境后先修连续中文点名与字面 @ 边界，再由老板确认单个隔离 Markdown 任务的真实认领试验。我的验收重点是老板在同一窗口能判断「等批准、等认领、交付待QA」，不会再因沉默来回找人。@酥米 请再核对架构里的点名契约与验收门槛是否清楚；大肥鱼、格米分别从实现和运维角度补充即可，先不扩大范围。
